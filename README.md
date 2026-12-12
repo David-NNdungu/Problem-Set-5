@@ -9,7 +9,7 @@ I compare churn prediction with discount targeting using simulated randomized da
 - `ai-appendix.md`: Phase 4 prompts, complete responses, revisions, and AI-use account.
 - `engagement_memo.md`: a separate copy of the notebook’s memo.
 - `results/`: simulated data, output tables, figures, and headline numbers.
-- `requirements.txt`: package versions used to run the analysis.
+
 
 ## Running the notebook
 
