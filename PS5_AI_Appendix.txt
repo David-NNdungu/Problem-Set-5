@@ -1,0 +1,173 @@
+# AI Appendix — PS5
+
+## Scope of use
+
+# AI Appendix
+
+I completed Phases 1–3 independently, without generative AI assistance.
+
+I used ChatGPT in Phase 4 as required. Below are both prompts, the complete responses, and the changes I made after reviewing the output.
+
+## Model and date
+
+ChatGPT; December 11, 2026. The interface did not expose a more precise model identifier. The two prompt applications and responses below were written in this conversation. The revised prompt was composed in the conversation; this is not a claim that I made separate calls to an external model. I preserve the complete assignment-specific response text.
+
+## Version 1
+
+### Prompt
+
+```text
+[Prep] Act as a data scientist who has deployed uplift models for
+retention targeting and has seen them fail.
+
+[Request] I have a churn model and simulated data where the true
+response to a discount is heterogeneous and uncorrelated with churn
+risk, and the discount was given at random to half the customers.
+Implement a two-model uplift estimator (a T-learner) -- separate
+models for treated and control, differenced -- and a single-model
+S-learner alternative -- one model with the discount as a feature,
+scored with it switched on and off -- then produce a Qini curve
+comparing both against targeting by predicted churn risk.
+
+[Iterate] scikit-learn and numpy. Reuse my feature matrix and my
+recorded true uplift so I can score the estimators against truth.
+
+[Mechanism Check] Explain what data an uplift model REQUIRES that a
+churn model does not, and why fitting one on purely observational
+data does not solve the identification problem I described.
+
+[Evaluate] On my data, how much better is uplift targeting than risk
+targeting, and do the two estimators recover the true
+heterogeneity or just noise?
+```
+
+### Raw response
+
+A T-learner fits churn separately in each randomized arm. An S-learner fits one model with treatment included, then predicts each customer twice. Because churn is undesirable, retention uplift is predicted control churn minus predicted treated churn.
+
+```python
+from sklearn.base import clone
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.pipeline import Pipeline
+import numpy as np
+
+def initial_uplift(X_train, y_train, treatment_train, X_eval, preprocessor):
+    def learner():
+        return Pipeline([
+            ("prep", clone(preprocessor)),
+            ("model", RandomForestClassifier(
+                n_estimators=200, min_samples_leaf=50,
+                max_depth=6, random_state=42, n_jobs=2))
+        ])
+
+    control = treatment_train == 0
+    treated = treatment_train == 1
+    m0 = learner().fit(X_train.loc[control], y_train.loc[control])
+    m1 = learner().fit(X_train.loc[treated], y_train.loc[treated])
+    t_score = (m0.predict_proba(X_eval)[:, 1]
+               - m1.predict_proba(X_eval)[:, 1])
+
+    # The S-learner needs a preprocessor that includes this new column.
+    train_s = X_train.assign(discount=treatment_train)
+    eval0 = X_eval.assign(discount=0)
+    eval1 = X_eval.assign(discount=1)
+    return t_score, train_s, eval0, eval1
+```
+
+This first implementation is incomplete: the S-learner still needs a fitted model and a preprocessor that retains `discount`. Without that change, a column-selecting preprocessor could silently discard treatment. It also needs the Qini comparison and numerical evaluation before answering whether either estimator works.
+
+For truth-based Qini evaluation, sort held-out customers by each score, accumulate their recorded true probability reductions, and subtract the gain from random targeting at the same depth. Include risk targeting and the oracle ranking. Compare policy values at a fixed depth, and compare estimated effects with truth using correlation and squared error against a constant-effect baseline.
+
+Uplift estimation requires treatment assignment, outcomes in both arms, and pretreatment covariates with treatment overlap. Randomization identifies the conditional treatment contrast under consistency and no interference. With observational discounts, separate models do not remove confounding: conditional exchangeability and overlap would still need justification. I cannot report how much better targeting is until the estimators have been run on the held-out data.
+
+## Version 2
+
+### Revised prompt
+
+```text
+[Prep] Act as a data scientist reviewing my randomized retention simulation.
+
+[Request] Complete the T-learner and S-learner using `X_train`, `y_train`, `X_test`, and `truth`. Assignment is `truth['discount']`; benefit is `truth['true_uplift'] = p0 - p1`. `NUM` and `CAT` list the pretreatment features. Use `cp.build_pipeline` so preprocessing stays inside each training fit. Explicitly include `discount` in the S-learner's numeric columns.
+
+[Iterate] Use matched random-forest settings for both learners. Train only on `train_ids` and evaluate only on `test_ids`. Return positive scores for reduced churn. Keep truth out of fitting. Produce centered cumulative-gain Qini curves against risk targeting, a random baseline, and the oracle, with both recorded-truth and randomized-outcome versions.
+
+[Mechanism Check] Explain assignment, overlap, confounding, and why the risk model's treatment-mixture probabilities are not untreated risk.
+
+[Evaluate] Report held-out effect RMSE against a constant training-arm ATE baseline, rank correlation, and true policy value at 20% depth. Bootstrap paired policy differences, explain what those intervals omit, and decide from the measured results whether either learner recovers useful heterogeneity. Do not invent results.
+```
+
+### Raw response
+
+The treatment indicator must enter the S-learner’s preprocessor. Neither learner should receive potential outcomes, true probabilities, or true uplift during fitting. I would use the following implementation:
+
+```python
+def fit_uplift(X_train, y_train, X_test, truth, NUM, CAT, cp):
+    treatment = truth.loc[X_train.index, "discount"]
+    settings = dict(n_estimators=300, max_depth=6,
+                    min_samples_leaf=80, max_features=1.0)
+    control = treatment == 0
+    treated = treatment == 1
+
+    m0 = cp.build_pipeline(NUM, CAT, "forest", **settings)
+    m1 = cp.build_pipeline(NUM, CAT, "forest", **settings)
+    m0.fit(X_train.loc[control], y_train.loc[control])
+    m1.fit(X_train.loc[treated], y_train.loc[treated])
+    cp.assert_train_only(m0, X_train.loc[control], X_test)
+    cp.assert_train_only(m1, X_train.loc[treated], X_test)
+
+    train_s = X_train.assign(discount=treatment)
+    eval0 = X_test.assign(discount=0)
+    eval1 = X_test.assign(discount=1)
+    single = cp.build_pipeline(NUM + ["discount"], CAT,
+                               "forest", **settings)
+    single.fit(train_s, y_train)
+    cp.assert_train_only(single, train_s, eval0)
+
+    scores = {
+        "T": m0.predict_proba(X_test)[:, 1]
+             - m1.predict_proba(X_test)[:, 1],
+        "S": single.predict_proba(eval0)[:, 1]
+             - single.predict_proba(eval1)[:, 1],
+    }
+    training_ate = (y_train.loc[control].mean()
+                    - y_train.loc[treated].mean())
+    return scores, float(training_ate)
+
+def centered_gain(score, benefit):
+    order = np.argsort(-np.asarray(score), kind="stable")
+    benefit = np.asarray(benefit)
+    fraction = np.arange(len(order) + 1) / len(order)
+    gain = np.r_[0.0, np.cumsum(benefit[order])] / len(order)
+    return fraction, gain - fraction * benefit.mean()
+```
+
+For the truth-based curve, `benefit` is held-out `true_uplift`. For the randomized-outcome curve, use `Y*(1-W)/0.5 - Y*W/0.5`. The latter is an inverse-probability estimate of retention benefit under known randomization; it can be noisy. Each curve is centered on its own full-population gain. Its area measures ranking above random targeting, rather than total treatment effectiveness.
+
+Compare both scores with predicted churn risk and the oracle. At 20% depth, sum true uplift among selected customers, multiply by retained contribution, and subtract discount spending. Bootstrap the same held-out customer indices for all policies to obtain paired differences. These intervals condition on the fitted models and omit retraining uncertainty.
+
+For effect accuracy, compare each learner’s RMSE with a constant effect estimated from the training-arm mean difference. Report rank correlation with true uplift and performance by response segment. A positive correlation alone is insufficient if the policy improvement is small or uncertain.
+
+Random assignment supplies exchangeability; both arms supply overlap. Observational treatment requires additional confounding assumptions that these estimators cannot establish. The risk model estimates churn under the randomized treatment mixture, so it is not an untreated-risk model. Whether either learner finds useful heterogeneity remains an empirical question until the held-out results are computed.
+
+## Changes made after review
+
+- I did not use the incomplete first function as the submitted estimator; it returned S-learner inputs without fitting that learner.
+- I replaced generic inputs with my recorded assignment, feature lists, split indices, and truth columns.
+- I added discount to the S-learner numeric columns so the preprocessor retains it.
+- I used the revised response's fitted T-learner and S-learner code without modifying those two functions.
+- I used 300 trees, leaf size 80, depth 6, and all features for matched learner settings fixed before held-out evaluation.
+- I added the actual calls, both Qini plots, risk and oracle comparisons, and the 20% policy-value table around those functions.
+- I added the training-only constant-effect RMSE comparison and response-segment means.
+- I added 600 paired held-out customer bootstraps and stated that they exclude retraining uncertainty.
+- I added assertions to check the uplift sign, truth separation, and training-only preprocessing.
+- I kept the noisy randomized-outcome curve rather than replacing it with the smoother known-truth curve.
+- I wrote the numerical interpretation and memo from executed outputs, not from the model's untested expectations.
+- I added an explanation of the outcome-only Qini ranking reversal after inspecting the plot.
+- I kept the first response's limitations in this transcript instead of rewriting it as a successful first attempt.
+
+## Recorded evaluation
+
+My held-out results show some ranking signal, but noisy effect estimates. The T-learner and S-learner have truth rank correlations of 0.265 and 0.311. Their effect RMSEs are 0.0539 and 0.0343, both worse than the training-only constant baseline's 0.0295. At 20% depth, expected net contribution is $-588.00 for T, $-55.20 for S, and $-1,632.00 for risk targeting. Both paired improvement intervals are above zero. This is evidence of useful ranking relative to risk in this simulation, not accurate recovery of the effect sizes. Neither learner produces positive net value at this depth, so improvement over a poor policy does not justify deployment.
+
+
+The randomized-outcome Qini curve actually favors risk targeting over the uplift learners in this held-out draw. Because I know the simulated truth, I can recognize this reversal as evaluation noise. Without that truth, this outcome-only evidence would not support deploying uplift targeting; it strengthens the case for a larger independent policy experiment.
